@@ -5,7 +5,7 @@ use project_uninit::partial_init;
 use std::{
     io,
     mem::{self, MaybeUninit},
-    num::{NonZeroU32, NonZeroUsize},
+    num::NonZeroU32,
     os::windows::prelude::{AsRawHandle, HandleOrInvalid, OwnedHandle},
     ptr,
 };
@@ -166,7 +166,9 @@ impl SpotifyProcessScanner {
     async fn listen_running(&self, info: SpotifyInfo) -> io::Result<Option<SpotifyState>> {
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let thread_id = get_window_thread_id(info.main_window);
+        let Ok(thread_id) = get_window_thread_id(info.main_window) else {
+            return Ok(Some(SpotifyState::Stopped));
+        };
         let process_id = info.process.pid()?;
         let event_hook = WindowEventHook::hook(
             EventFilter::default()
@@ -200,50 +202,47 @@ impl SpotifyProcessScanner {
     }
 }
 
-fn get_window_title_length(window: WindowHandle) -> io::Result<Option<NonZeroUsize>> {
+fn get_window_title_length(window: WindowHandle) -> io::Result<usize> {
     unsafe { SetLastError(0) };
     let result = unsafe { GetWindowTextLengthW(window.as_ptr()) };
     if result == 0 && unsafe { GetLastError() } != 0 {
         Err(io::Error::last_os_error())
     } else {
-        Ok(NonZeroUsize::new(result as usize))
+        Ok(result as usize)
     }
 }
 
-fn get_window_title(window: WindowHandle) -> io::Result<Option<String>> {
-    let text_len = if let Some(length) = get_window_title_length(window)? {
-        length.get()
-    } else {
-        return Ok(None);
-    };
+fn get_window_title(window: WindowHandle) -> io::Result<String> {
+    let text_len = get_window_title_length(window)?;
+    if text_len == 0 {
+        return Ok(String::new());
+    }
 
     let mut text = Vec::with_capacity(text_len + 1); // +1 for null terminator
+    unsafe { SetLastError(0) };
     let result =
         unsafe { GetWindowTextW(window.as_ptr(), text.as_mut_ptr(), text.capacity() as i32) };
-    if result != 0 {
-        let text_len = result as usize;
-        unsafe { text.set_len(text_len) };
-        let text = String::from_utf16_lossy(&text);
-        Ok(Some(text))
-    } else {
-        Err(io::Error::last_os_error())
+    if result == 0 && unsafe { GetLastError() } != 0 {
+        return Err(io::Error::last_os_error());
     }
+    unsafe { text.set_len(result as usize) };
+    Ok(String::from_utf16_lossy(&text))
 }
 
 fn get_window_process(window: WindowHandle) -> io::Result<OwnedProcess> {
-    let process_id = get_window_process_id(window);
+    let process_id = get_window_process_id(window)?;
     OwnedProcess::from_pid(process_id.get())
 }
 
-fn get_window_thread_id(window: WindowHandle) -> NonZeroU32 {
+fn get_window_thread_id(window: WindowHandle) -> io::Result<NonZeroU32> {
     let thread_id = unsafe { GetWindowThreadProcessId(window.as_ptr(), ptr::null_mut()) };
-    NonZeroU32::new(thread_id).unwrap()
+    NonZeroU32::new(thread_id).ok_or_else(io::Error::last_os_error)
 }
 
-fn get_window_process_id(window: WindowHandle) -> NonZeroU32 {
-    let mut process_id = MaybeUninit::uninit();
-    let _thread_id = unsafe { GetWindowThreadProcessId(window.as_ptr(), process_id.as_mut_ptr()) };
-    NonZeroU32::new(unsafe { process_id.assume_init() }).unwrap()
+fn get_window_process_id(window: WindowHandle) -> io::Result<NonZeroU32> {
+    let mut process_id = 0;
+    unsafe { GetWindowThreadProcessId(window.as_ptr(), &raw mut process_id) };
+    NonZeroU32::new(process_id).ok_or_else(io::Error::last_os_error)
 }
 
 fn is_spotify_process(process: impl Process) -> bool {
@@ -257,7 +256,7 @@ fn is_spotify_process(process: impl Process) -> bool {
 }
 
 fn is_main_spotify_window(window: WindowHandle) -> bool {
-    let Ok(Some(title)) = get_window_title(window) else {
+    let Ok(title) = get_window_title(window) else {
         return false;
     };
 
