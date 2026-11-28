@@ -383,7 +383,7 @@ fn list_thread_windows(thread_id: u32, include_children: bool) -> Vec<WindowHand
         EnumThreadWindows(
             thread_id,
             Some(enum_proc),
-            (&raw mut windows).addr().cast_signed(),
+            (&raw mut windows).expose_provenance().cast_signed(),
         )
     };
 
@@ -395,7 +395,7 @@ fn list_thread_windows(thread_id: u32, include_children: bool) -> Vec<WindowHand
                 EnumChildWindows(
                     window.as_ptr(),
                     Some(enum_proc),
-                    (&raw mut windows).addr().cast_signed(),
+                    (&raw mut windows).expose_provenance().cast_signed(),
                 )
             };
         }
