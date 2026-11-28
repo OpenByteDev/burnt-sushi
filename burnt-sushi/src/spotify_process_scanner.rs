@@ -11,7 +11,7 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{ERROR_NO_MORE_FILES, FALSE, GetLastError, HWND, SetLastError},
+        Foundation::{ERROR_NO_MORE_FILES, FALSE, GetLastError, HWND, SetLastError, TRUE},
         System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
         },
@@ -375,7 +375,7 @@ fn list_thread_windows(thread_id: u32, include_children: bool) -> Vec<WindowHand
     extern "system" fn enum_proc(window_handle: HWND, windows: isize) -> BOOL {
         let windows = unsafe { &mut *(windows as *mut Vec<WindowHandle>) };
         windows.push(unsafe { WindowHandle::new_unchecked(window_handle) });
-        FALSE
+        TRUE // continue
     }
 
     let mut windows = Vec::<WindowHandle>::new();
