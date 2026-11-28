@@ -78,6 +78,7 @@ async fn main() {
     }
 
     configure_log_file(ARGS.log_file.clone());
+    install_panic_hook();
 
     info!("{APP_NAME_WITH_VERSION}");
     trace!(
@@ -153,6 +154,16 @@ fn configure_log_file(mut path: Option<PathBuf>) {
     if let Some(log_file) = path {
         logger::global::get().file = Some(FileLog::new(log_file));
     }
+}
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
+        logger::global::log_panic(&format!("thread '{name}' {info}"));
+        default_hook(info);
+    }));
 }
 
 async fn run_singleton() {

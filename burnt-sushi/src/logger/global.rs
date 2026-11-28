@@ -1,6 +1,6 @@
 use std::{
-    fmt::Debug,
-    sync::{Mutex, MutexGuard},
+    fmt::{Debug, Display},
+    sync::{Mutex, MutexGuard, TryLockError},
 };
 
 use chrono::Local;
@@ -28,6 +28,15 @@ pub fn unset() {
     logger.file = None;
 }
 
+/// Logs from a panic hook without blocking or panicking on the logger lock.
+pub fn log_panic(message: &str) {
+    match LOGGER.0.try_lock() {
+        Ok(mut logger) => logger.write(log::Level::Error, message),
+        Err(TryLockError::Poisoned(e)) => e.into_inner().write(log::Level::Error, message),
+        Err(TryLockError::WouldBlock) => fallback_log!("{message}"),
+    }
+}
+
 #[derive(Debug)]
 pub struct GlobalLoggerHolder(Mutex<GlobalLogger>);
 
@@ -53,6 +62,20 @@ impl GlobalLogger {
     pub fn has_log_file(&self) -> bool {
         self.file.is_some()
     }
+
+    fn write(&mut self, level: log::Level, args: impl Display) {
+        let message = format!("[{level}] {args}");
+        if let Err(e) = self.console.log(&message) {
+            fallback_log!("Failed to write to console ({e:#}): {message}");
+        }
+        if let Some(file) = &mut self.file {
+            let date_time = Local::now().format("%Y-%m-%d %H:%M:%S");
+            let message = format!("{date_time} [{level}] {args}");
+            if let Err(e) = file.log(&message) {
+                fallback_log!("Failed to write to log file ({e:#}): {message}");
+            }
+        }
+    }
 }
 
 impl Log for GlobalLoggerHolder {
@@ -66,17 +89,7 @@ impl Log for GlobalLoggerHolder {
         }
 
         let mut logger = self.0.lock().unwrap();
-        let message = format!("[{}] {}", record.level(), record.args());
-        if let Err(e) = logger.console.log(&message) {
-            fallback_log!("Failed to write to console ({e:#}): {message}");
-        }
-        if let Some(file) = &mut logger.file {
-            let date_time = Local::now().format("%Y-%m-%d %H:%M:%S");
-            let message = format!("{} [{}] {}", date_time, record.level(), record.args());
-            if let Err(e) = file.log(&message) {
-                fallback_log!("Failed to write to log file ({e:#}): {message}");
-            }
-        }
+        logger.write(record.level(), record.args());
     }
 
     fn flush(&self) {}
