@@ -4,6 +4,7 @@ macro_rules! fallback_log {
         eprintln!($($arg)*)
     };
 }
+pub(crate) use fallback_log;
 
 pub mod console;
 pub mod file;

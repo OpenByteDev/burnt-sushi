@@ -9,6 +9,8 @@ use std::{
     mem::{self, MaybeUninit},
     os::windows::prelude::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr,
+    sync::mpsc::{self, SyncSender, TrySendError},
+    thread,
 };
 
 use dll_syringe::process::{OwnedProcess, Process};
@@ -23,7 +25,9 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::APP_NAME_WITH_VERSION;
+use crate::{APP_NAME_WITH_VERSION, logger::fallback_log};
+
+const PIPED_QUEUE_LEN: usize = 1000;
 
 #[derive(Debug)]
 pub struct Console(ConsoleImpl);
@@ -32,7 +36,10 @@ pub struct Console(ConsoleImpl);
 enum ConsoleImpl {
     Attach,
     Alloc,
-    Piped { process: OwnedProcess, pipe: File },
+    Piped {
+        process: OwnedProcess,
+        line_tx: SyncSender<String>,
+    },
 }
 
 unsafe impl Send for Console {}
@@ -81,6 +88,18 @@ impl Console {
             return Err(io::Error::last_os_error());
         }
 
+        let mut pipe = File::from(child_stdin_write_pipe);
+        let (line_tx, line_rx) = mpsc::sync_channel::<String>(PIPED_QUEUE_LEN);
+        thread::Builder::new()
+            .name("console-pipe".into())
+            .spawn(move || {
+                for line in line_rx {
+                    if writeln!(pipe, "{line}").is_err() {
+                        break;
+                    }
+                }
+            })?;
+
         let mut title = U16CString::from_str(APP_NAME_WITH_VERSION).unwrap();
         let mut command_line =
             U16CString::from_str("powershell.exe -Command \"for(;;) { $m = Read-Host }\"").unwrap();
@@ -121,8 +140,7 @@ impl Console {
         unsafe { CloseHandle(process_info.hThread) };
 
         let process = unsafe { OwnedProcess::from_raw_handle(process_info.hProcess) };
-        let pipe = File::from(child_stdin_write_pipe);
-        Ok(Self(ConsoleImpl::Piped { process, pipe }))
+        Ok(Self(ConsoleImpl::Piped { process, line_tx }))
     }
 
     pub fn is_active(&self) -> bool {
@@ -141,7 +159,15 @@ impl Console {
     pub fn println(&mut self, message: impl Display) -> io::Result<()> {
         match &mut self.0 {
             ConsoleImpl::Attach | ConsoleImpl::Alloc => writeln!(io::stdout(), "{message}")?,
-            ConsoleImpl::Piped { pipe, .. } => writeln!(pipe, "{message}")?,
+            ConsoleImpl::Piped { line_tx, .. } => match line_tx.try_send(message.to_string()) {
+                Ok(()) => {}
+                Err(TrySendError::Full(line)) => {
+                    fallback_log!("Console queue full, dropping line: {line}");
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                }
+            },
         }
         Ok(())
     }
