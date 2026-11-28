@@ -1,6 +1,6 @@
 use dll_syringe::process::{OwnedProcess, Process};
 use fallible_iterator::FallibleIterator;
-use log::info;
+use log::{error, info};
 use project_uninit::partial_init;
 use std::{
     io,
@@ -8,6 +8,7 @@ use std::{
     num::NonZeroU32,
     os::windows::prelude::{AsRawHandle, HandleOrInvalid, OwnedHandle},
     ptr,
+    time::Duration,
 };
 use windows_sys::{
     Win32::{
@@ -70,26 +71,28 @@ impl SpotifyProcessScanner {
     }
 
     #[allow(dead_code)]
-    pub fn spawn(self) -> tokio::task::JoinHandle<io::Result<()>> {
+    pub fn spawn(self) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move { self.run().await })
     }
 
-    pub async fn run(&self) -> io::Result<()> {
+    pub async fn run(&self) {
+        const MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
+        const MAX_RETRY_DELAY: Duration = Duration::from_mins(1);
+
         while !self.notifier.is_closed() {
-            let state = self.notifier.borrow().try_clone()?;
-            let new_state = match state {
-                SpotifyState::Stopped => self.listen_stopped().await?,
-                SpotifyState::Running(info) => self.listen_running(info).await?,
-            };
-
-            if let Some(new_state) = new_state {
-                self.change_state(new_state);
-            } else {
-                break;
-            }
+            let new_state =
+                retry_with_backoff(MIN_RETRY_DELAY, MAX_RETRY_DELAY, || self.listen()).await;
+            self.change_state(new_state);
         }
+    }
 
-        Ok(())
+    async fn listen(&self) -> io::Result<SpotifyState> {
+        let state = self.notifier.borrow().try_clone()?;
+        let new_state = match state {
+            SpotifyState::Stopped => self.listen_stopped().await?,
+            SpotifyState::Running(info) => self.listen_running(info).await?,
+        };
+        new_state.ok_or_else(|| io::Error::other("window event hook stopped unexpectedly"))
     }
 
     fn find_spotify() -> io::Result<Option<SpotifyInfo>> {
@@ -216,6 +219,27 @@ impl SpotifyProcessScanner {
 
         event_hook.unhook().await?;
         Ok(new_state)
+    }
+}
+
+async fn retry_with_backoff<T, Fut>(
+    min_delay: Duration,
+    max_delay: Duration,
+    mut f: impl FnMut() -> Fut,
+) -> T
+where
+    Fut: Future<Output = io::Result<T>>,
+{
+    let mut delay = min_delay;
+    loop {
+        match f().await {
+            Ok(value) => return value,
+            Err(e) => {
+                error!("Operation failed, retrying in {delay:?}: {e:#}");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(max_delay);
+            }
+        }
     }
 }
 
