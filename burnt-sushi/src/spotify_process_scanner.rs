@@ -75,8 +75,6 @@ impl SpotifyProcessScanner {
     }
 
     pub async fn run(&self) -> io::Result<()> {
-        self.scan()?;
-
         while !self.notifier.is_closed() {
             let state = self.notifier.borrow().try_clone()?;
             let new_state = match state {
@@ -94,7 +92,7 @@ impl SpotifyProcessScanner {
         Ok(())
     }
 
-    pub fn scan(&self) -> io::Result<()> {
+    fn find_spotify() -> io::Result<Option<SpotifyInfo>> {
         for process in OwnedProcess::all() {
             if !is_spotify_process(process.borrowed()) {
                 continue;
@@ -104,15 +102,14 @@ impl SpotifyProcessScanner {
             while let Some(window) = windows.next()? {
                 if is_main_spotify_window(window) {
                     drop(windows);
-                    self.change_state(SpotifyState::Running(SpotifyInfo {
+                    return Ok(Some(SpotifyInfo {
                         process,
                         main_window: window,
                     }));
-                    return Ok(());
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn change_state(&self, new_state: SpotifyState) {
@@ -135,6 +132,20 @@ impl SpotifyProcessScanner {
             event_tx,
         )
         .await?;
+
+        // Spotify may already be running, either from before this app started
+        // or because it started before the hook was installed.
+        match Self::find_spotify() {
+            Ok(Some(info)) => {
+                event_hook.unhook().await?;
+                return Ok(Some(SpotifyState::Running(info)));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                event_hook.unhook().await?;
+                return Err(e);
+            }
+        }
 
         while let Some(event) = event_rx.recv().await {
             // scoped to make future Send
@@ -183,6 +194,12 @@ impl SpotifyProcessScanner {
             event_tx,
         )
         .await?;
+
+        // The window may have been destroyed before the hook was installed.
+        if get_window_thread_id(info.main_window).ok() != Some(thread_id) {
+            event_hook.unhook().await?;
+            return Ok(Some(SpotifyState::Stopped));
+        }
 
         let new_state = loop {
             if let Some(event) = event_rx.recv().await {
